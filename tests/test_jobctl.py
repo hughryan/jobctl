@@ -77,7 +77,7 @@ sys.exit(int(os.environ.get("FAKE_SSH_EXIT") or "0"))
 # Prints the environment the *job* actually sees, so the supervisor's composition order can
 # be asserted from the outside rather than by reading supervise().
 ENV_PROBE = ("import json, os; "
-             "print(json.dumps({k: os.environ.get(k) for k in ('PYTHONUNBUFFERED', 'FOO')}))")
+             "print(json.dumps({k: os.environ.get(k) for k in ('PYTHONUNBUFFERED', 'FOO', 'TAG')}))")
 
 
 def free_port():
@@ -255,9 +255,9 @@ class DaemonHarness:
     def stop_daemon(cls):
         stop_isolated_daemon(cls.env, cls.state_dir)
 
-    def submit(self, *args, name="t", timeout=60):
+    def submit(self, *args, name="t", timeout=60, env=None):
         """Submit a job and return its id, failing the test if the submit failed."""
-        rc, out, err = run_cli(self.env, "submit", "--name", name, *args, timeout=timeout)
+        rc, out, err = run_cli(env or self.env, "submit", "--name", name, *args, timeout=timeout)
         self.assertEqual(rc, 0, f"submit failed: {err}")
         return out.strip()
 
@@ -306,9 +306,11 @@ class TestInvariants(DaemonHarness, unittest.TestCase):
         self.assertEqual(rc, 0, err)
         return out
 
-    def env_probe(self, *submit_opts):
-        """Submit the env probe with `submit_opts` and return what the job saw, as a dict."""
-        job_id = self.submit(*submit_opts, "--", sys.executable, "-c", ENV_PROBE, name="envprobe")
+    def env_probe(self, *submit_opts, env=None):
+        """Submit the env probe with `submit_opts`, from `env` if given, and return what the job
+        saw, as a dict."""
+        job_id = self.submit(*submit_opts, "--", sys.executable, "-c", ENV_PROBE, name="envprobe",
+                             env=env)
         lines = [line for line in self.job_log(job_id).splitlines() if line.strip()]
         self.assertTrue(lines, "env probe produced no output")
         return json.loads(lines[-1])
@@ -651,6 +653,17 @@ class TestInvariants(DaemonHarness, unittest.TestCase):
         seen = self.env_probe("--env", "FOO=bar")
         self.assertEqual(seen["FOO"], "bar")
         self.assertEqual(seen["PYTHONUNBUFFERED"], "1")
+
+    def test_pass_env_variables_follow_the_submitter_not_the_daemon(self):
+        """JOBCTL_PASS_ENV: the submitter's value, else empty over the daemon's; --env wins."""
+        submitter = dict(self.env, JOBCTL_PASS_ENV="TAG, FOO", TAG="mine")
+        submitter.pop("FOO", None)
+        seen = self.env_probe(env=submitter)
+        self.assertEqual(seen["TAG"], "mine")
+        self.assertEqual(seen["FOO"], "", "a named variable the submitter lacks was not cleared")
+        self.assertEqual(self.env_probe("--env", "TAG=explicit", env=submitter)["TAG"], "explicit")
+        self.assertIsNone(self.env_probe(env=dict(self.env, TAG="unnamed"))["TAG"],
+                          "a variable JOBCTL_PASS_ENV does not name reached the job")
 
     # --- invariant: hand-parsed arguments report their own errors ---------------------
 

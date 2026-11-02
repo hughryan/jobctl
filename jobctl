@@ -196,6 +196,13 @@ def cmd_submit(args):
         else:
             print(f"error: unknown option {opts[i]}", file=sys.stderr)
             sys.exit(2)
+    # The variables JOBCTL_PASS_ENV names (comma-separated) follow the submitter, not the daemon's
+    # inherited environment, so a tag such as a terminal's session id names whoever submitted the
+    # job. One the submitter lacks is set empty, clearing whatever the daemon inherited. An
+    # explicit --env still wins.
+    for key in (k.strip() for k in os.environ.get("JOBCTL_PASS_ENV", "").split(",")):
+        if key:
+            env.setdefault(key, os.environ.get(key, ""))
     result = request("POST", "/api/jobs",
                      {"name": name, "cmd": command, "cwd": cwd or os.getcwd(), "env": env,
                       "after": after})

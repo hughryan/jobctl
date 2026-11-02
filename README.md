@@ -404,6 +404,17 @@ first `=` only, so a value may itself contain `=`, and a repeated key takes its 
 $ jobctl submit --name train --env CUDA_VISIBLE_DEVICES=1 --env WANDB_MODE=offline -- python train.py
 ```
 
+A job otherwise inherits the environment of the daemon, which is whichever shell first started it.
+To have some variables follow the submitter instead, name them, comma-separated, in
+`JOBCTL_PASS_ENV` in the submitter's environment: each is passed from there, or set empty if the
+submitter lacks it, so the daemon's stale value never reaches the job. An explicit `--env` still
+wins. A terminal that tags its processes (say, with a session id) can set this so that its jobs
+carry its tag:
+
+```bash
+$ export JOBCTL_PASS_ENV=TERM_SESSION_ID
+```
+
 Nothing about any of this is tied to a particular language or tool. `jobctl submit -- <anything>`
 works for any command you would otherwise run in a terminal.
 
