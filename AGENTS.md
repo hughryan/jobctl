@@ -76,7 +76,8 @@ well-intentioned refactor breaks.
   it the first `--host` call inside a script fed from stdin consumes the rest of that script as
   input for the remote command, and every later line silently never runs. That breaks this
   tool's own documented polling idiom — `while ! jobctl --host h wait ...; do :; done` piped
-  into a shell, which both `README.md` and the agent skill instruct people to use — and it
+  into a shell, which `README.md` documents for scripts (the agent skill asks for one `wait`
+  per tool call instead, so that each wake reaches the model) — and it
   fails without an error, so the loop simply appears to have worked. No subcommand ever needs
   local stdin: the job's own stdin is `DEVNULL`, set by the supervisor.
 - **A pause SIGSTOPs the whole process group, supervisor included, and `paused` is not a

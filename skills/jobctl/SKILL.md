@@ -32,10 +32,10 @@ jobctl --host <ssh-alias> <any of the above>                         # run that 
 
 `jobctl list` deliberately shows only the last 24 hours of jobs plus every job still `running`, `stopping` or `paused`, so a long-lived daemon's hundreds of finished jobs don't flood the output - a running job is never hidden, however old it is. Widen the window with `--since 7d` (`s`/`m`/`h`/`d`, a bare number meaning seconds) or drop it with `--all`; a footer tells you how many rows were hidden. `jobctl status <id>` still works for any job, hidden or not.
 
-`jobctl logs <id> --follow` prints the last `--tail` lines (default 200) and then streams only new output, like `tail -f` - it does **not** replay the whole log. It ends with exit 0 when the job reaches a terminal state, or exit 1 when the `JOBCTL_MAX_WAIT` blocking ceiling elapses (45 minutes by default; explained under *Sizing `--timeout`* below) with the job still running. `--tail 0` is therefore the resume mode - new output only, nothing you have already seen:
+`jobctl logs <id> --follow` prints the last `--tail` lines (default 200) and then streams only new output, like `tail -f` - it does **not** replay the whole log. It ends with exit 0 when the job reaches a terminal state, or exit 1 when the `JOBCTL_MAX_WAIT` blocking ceiling elapses (45 minutes by default; explained under *Sizing `--timeout`* below) with the job still running. `--tail 0` is therefore the resume mode - new output only, nothing you have already seen - for the call you make after a window ends with the job still running (one call per window, as with `wait` below; never a shell loop around it):
 
 ```bash
-while ! jobctl logs "$JOB_ID" --follow --tail 0; do :; done
+jobctl logs "$JOB_ID" --follow --tail 0
 ```
 
 Prefer `--tail N` for a bounded look at a running job (`--tail 20`) over `--follow` when you only need a snapshot; following spends the whole window blocked and returns everything the job emits in it.
@@ -63,7 +63,7 @@ Log output already normalizes bare `\r` to line breaks (Python's line-splitting 
 ```bash
 jobctl --host cuda submit --name run-1 -- python train.py --config run-1.yaml
 jobctl --host cuda logs <id> --follow --tail 20
-while ! jobctl --host cuda wait "$JOB_ID" --timeout 540; do :; done
+jobctl --host cuda wait "$JOB_ID" --timeout 540
 ```
 
 The alias must be defined in `~/.ssh/config`; connection multiplexing is configured there too, not in `jobctl`. Without `--host`, behavior is exactly as documented everywhere else in this file.
@@ -90,21 +90,26 @@ Report the returned job id back to the caller (typically the lead) and end the t
 
 ## Pattern for subagents: waiting on a job
 
-If a subagent's job explicitly includes waiting for completion (e.g. "wait for training to finish, then evaluate"), do **not** poll in a loop that re-invokes a tool call every ~30-60s - that burns a call per tick while wall time barely passes, and it does not out-wait the harness's own reaping of unmanaged background work. Instead use `jobctl wait`, which blocks inside a single foreground Bash call and returns cleanly on either outcome:
+If a subagent's job explicitly includes waiting for completion (e.g. "wait for training to finish, then evaluate"), do **not** poll with a tool call every ~30-60s - that burns a call per tick while wall time barely passes, and it does not out-wait the harness's own reaping of unmanaged background work. Instead use `jobctl wait`, which blocks inside a single foreground Bash call and returns cleanly on either outcome:
 
 ```bash
-while ! jobctl wait "$JOB_ID" --timeout 540; do :; done
+jobctl wait "$JOB_ID" --timeout 540
 ```
 
-Each iteration is one Bash call that blocks for up to `--timeout` seconds (default 540) and returns exit 0 once the job reaches a terminal state, or exit 1 with `"timed_out": true` if not - loop again in that case.
+One tool call is one wait. It blocks for up to `--timeout` seconds (default 540, 45 minutes at most) and returns exit 0 once the job reaches a terminal state, or exit 1 with `"timed_out": true` if not. On a timeout, check the log tail (*Detecting a stall* below) and make the same call again. The loop is yours - a tool call per iteration, with a turn between - and never a shell `while` around the wait:
+
+- A shell loop inside one Bash call, or inside a Monitor, returns nothing to you until the job ends. No API request is made in the meantime, so the cache window described below is lost exactly as if the 45-minute bound were not there, and nobody looks at the log between waits.
+- Against `--host` it spins without a pause when `ssh` fails, since every failed wait exits non-zero at once.
+
+Set the Bash call's own `timeout` a little above `--timeout`. A background watcher follows the same rule: a single `jobctl wait`, and on the timed-out wake re-arm it if the job is still running. A shell loop belongs only in a script that waits with nobody's context blocked on it, and there `jobctl submit --after ID` usually replaces it.
 
 ### Sizing `--timeout` - the cache window, not the harness ceiling
 
-The binding constraint on a single blocking call is not the harness's Bash timeout ceiling. It is your own prompt cache: the cached context has a 60-minute TTL that is refreshed on every API request the session makes, and while you sit blocked inside one foreground Bash call you make none. So what has to stay under 60 minutes is the *request-to-request* interval - block duration, plus the tool return, plus the model turn that follows. Exceed it and the session's whole context (often 250k+ tokens) is re-read cold, which costs far more than the loop iteration you were avoiding.
+The binding constraint on a single blocking call is not the harness's Bash timeout ceiling. It is your own prompt cache: the cached context has a 60-minute TTL that is refreshed on every API request the session makes, and while you sit blocked inside one foreground Bash call you make none. So what has to stay under 60 minutes is the *request-to-request* interval - block duration, plus the tool return, plus the model turn that follows. Exceed it and the session's whole context (often 250k+ tokens) is re-read cold, which costs far more than the extra call you were avoiding.
 
-You cannot get this wrong by accident: `jobctl` enforces the bound rather than trusting advice. Any `--timeout` above `JOBCTL_MAX_WAIT` (default 2700s = 45 minutes, the remainder being margin for the turn) is clamped to it, with a note on stderr; `logs --follow` is bounded the same way. Exit codes are untouched, so a clamped wait that expires is an ordinary timeout and the loop above simply runs another iteration. Do not raise `JOBCTL_MAX_WAIT` to get a longer block - it is the user's setting, sized against the user's cache.
+You cannot get this wrong by accident: `jobctl` enforces the bound rather than trusting advice. Any `--timeout` above `JOBCTL_MAX_WAIT` (default 2700s = 45 minutes, the remainder being margin for the turn) is clamped to it, with a note on stderr; `logs --follow` is bounded the same way. Exit codes are untouched, so a clamped wait that expires is an ordinary timeout: you wake, check the job, and wait again. Do not raise `JOBCTL_MAX_WAIT` to get a longer block - it is the user's setting, sized against the user's cache.
 
-Looping is therefore the intended shape, not a workaround: waking at least every 45 minutes is what keeps the cache warm, and each wake-up is a free checkpoint (see below). Within that bound, still size `--timeout` from evidence rather than guessing:
+Waking is therefore the intended shape, not a workaround: returning to the model at least every 45 minutes is what keeps the cache warm through a long run, and each wake-up is a free checkpoint (see below). Within that bound, still size `--timeout` from evidence rather than guessing:
 
 - With no duration estimate yet, start with the 540s default (or shorter) and use what you observe - log growth rate, epoch/step timestamps, a stated ETA in the tool's own output - to size the next call's `--timeout`, rather than jumping straight to the bound.
 - Once a job has an evidenced steady rate (e.g. "3 epochs in 6 minutes, 47 to go"), it's reasonable to size `--timeout` to most of the remaining estimate in fewer, larger calls.
@@ -112,7 +117,7 @@ Looping is therefore the intended shape, not a workaround: waking at least every
 
 ### Detecting a stall vs. a slow job
 
-Every forced wake-up - a clamped wait expiring, or a `--follow` window elapsing - is a natural checkpoint; use it. `jobctl wait` only tells you the process is still alive - it does not know whether it's making progress. Before looping into another wait, compare the job's log against what you saw last cycle (e.g. `jobctl logs <id> --tail 5`, or note the line count from `jobctl status`'s log if you're tracking it). If the tail hasn't changed across two or three consecutive wait cycles for a job that normally emits periodic output, treat that as a likely hang rather than continuing to block on it - report it up instead of consuming another long `--timeout` window on a process that may never return. Jobs with no periodic output at all (silent until they finish) don't give you this signal; for those, size `--timeout` conservatively from any external estimate you have (dataset size, known step count) rather than assuming it'll finish.
+Every forced wake-up - a clamped wait expiring, or a `--follow` window elapsing - is a natural checkpoint; use it. `jobctl wait` only tells you the process is still alive - it does not know whether it's making progress. Before making the next wait call, compare the job's log against what you saw last cycle (e.g. `jobctl logs <id> --tail 5`, or note the line count from `jobctl status`'s log if you're tracking it). If the tail hasn't changed across two or three consecutive wait cycles for a job that normally emits periodic output, treat that as a likely hang rather than continuing to block on it - report it up instead of consuming another long `--timeout` window on a process that may never return. Jobs with no periodic output at all (silent until they finish) don't give you this signal; for those, size `--timeout` conservatively from any external estimate you have (dataset size, known step count) rather than assuming it'll finish.
 
 ## Why this exists
 

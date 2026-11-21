@@ -288,10 +288,12 @@ TTL and the session's entire context — often hundreds of thousands of tokens �
 minutes leaves margin for the tool return and the model turn that follow the block.
 
 A `--timeout` larger than the cap is clamped, with a note on stderr so the JSON on stdout stays
-parseable. Exit codes are unaffected: a clamped wait that expires is an ordinary timeout, so the
-documented `while ! jobctl wait "$JOB_ID"; do :; done` loop simply wakes up and re-blocks more
-often — which is the point. Raise the value if you
-want longer blocks; nothing here imposes an upper bound. With `--host`, a locally set value is
+parseable. Exit codes are unaffected: a clamped wait that expires is an ordinary timeout, so a
+caller that repeats `wait` simply wakes up more often — which is the point. For an agent the wake
+has to reach the model to count: one `jobctl wait` per tool call, repeated on timeout. The shell
+loop `while ! jobctl wait "$JOB_ID"; do :; done` is for a script; inside a single tool call it
+re-blocks without an API request, and the cache goes cold as it would with no cap at all. Raise
+the value if you want longer blocks; nothing here imposes an upper bound. With `--host`, a locally set value is
 forwarded to the remote `jobctl`, which would otherwise silently apply its own default.
 
 ### Commands
