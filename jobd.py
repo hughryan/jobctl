@@ -60,6 +60,12 @@ popens = {}
 # ignored, so it takes the supervisor down with the job and no result gets recorded; this
 # set lets reconcile_job report the -9 the daemon itself inflicted instead of "unknown".
 sigkilled = set()
+# job_ids the watcher reconciles each tick: every job whose record is in ACTIVE_STATUSES. A
+# terminal record never changes again, so reading thousands of them every tick would cost work
+# in proportion to every job ever submitted rather than to the jobs that can still move.
+# Seeded from disk when the daemon starts, added to whenever write_meta records an active
+# status, and pruned by the watcher once a reconcile finds the job terminal or its record gone.
+active_jobs = set()
 
 
 def job_dir(job_id):
@@ -114,6 +120,12 @@ def read_meta(job_id):
 
 def write_meta(job_id, meta):
     write_json_atomic(os.path.join(job_dir(job_id), "meta.json"), meta)
+    # Tracked here, at the one place a status is written, so no path that records an active
+    # status can leave the job unwatched: a submit, and also a transition racing the watcher
+    # (pause_job or stop_job acting on a read taken just before the job ended).
+    if meta["status"] in ACTIVE_STATUSES:
+        with lock:
+            active_jobs.add(job_id)
 
 
 def supervisor_path(job_id):
@@ -347,7 +359,7 @@ def reconcile_job(job_id):
     authoritative, whichever daemon instance launched the job; otherwise the job is still
     running unless the supervisor is provably gone, which means it died without recording.
     Writes meta.json only when something actually changed — the watcher calls this for
-    every job every 2 seconds, and must not continuously rewrite quiescent metadata.
+    every active job every 2 seconds, and must not continuously rewrite quiescent metadata.
     """
     meta = read_meta(job_id)
     # A queued job is active but has no process at all, so there is no liveness to check and
@@ -501,15 +513,15 @@ def stop_job(job_id):
     return meta
 
 
-def start_queued_jobs():
-    """Start every queued job whose dependency has left the active statuses.
+def start_queued_jobs(job_ids):
+    """Start every queued job among `job_ids` whose dependency has left the active statuses.
 
     The dependency's exit code is deliberately irrelevant: `--after` chains work, it does not
     express success, and a job queued behind a run that fails still has to get its turn — the
     alternative silently strands it forever with nothing to say so. A dependency whose record
     has been deleted counts as finished for the same reason.
     """
-    for job_id in list_job_ids():
+    for job_id in job_ids:
         try:
             meta = read_meta(job_id)
             if meta["status"] != "queued":
@@ -538,14 +550,44 @@ def start_queued_jobs():
             pass
 
 
+def seed_active_jobs():
+    """Track every job whose record on disk is active: the one full scan, at daemon start.
+
+    Jobs outlive the daemon, so a fresh one has to find the jobs an earlier one was watching,
+    or a job still running across a restart would never be finalised. A record that cannot be
+    read is skipped, as the watcher's own passes always skipped it.
+    """
+    found = set()
+    for job_id in list_job_ids():
+        try:
+            if read_meta(job_id)["status"] in ACTIVE_STATUSES:
+                found.add(job_id)
+        except Exception:
+            pass
+    with lock:
+        active_jobs.update(found)
+
+
+def reconcile_active_jobs(job_ids):
+    """Reconcile each of `job_ids`, and stop tracking those that are terminal or gone."""
+    for job_id in job_ids:
+        try:
+            if reconcile_job(job_id)["status"] in ACTIVE_STATUSES:
+                continue
+        except FileNotFoundError:
+            pass  # the job dir or its meta.json was deleted: nothing left to watch
+        except Exception:
+            continue
+        with lock:
+            active_jobs.discard(job_id)
+
+
 def watcher_loop():
     while True:
-        start_queued_jobs()
-        for job_id in list_job_ids():
-            try:
-                reconcile_job(job_id)
-            except Exception:
-                pass
+        with lock:
+            job_ids = sorted(active_jobs)
+        start_queued_jobs(job_ids)
+        reconcile_active_jobs(job_ids)
         # Reap supervisors that exited after their job's meta went terminal: reconcile_job
         # never polls a terminal job's handle again, and an unreaped supervisor would sit
         # as a zombie child of this daemon until it exits. Drop each handle once reaped -
@@ -713,6 +755,7 @@ def main():
     with open(os.path.join(STATE_DIR, "daemon.pid"), "w") as f:
         f.write(str(os.getpid()))
 
+    seed_active_jobs()
     threading.Thread(target=watcher_loop, daemon=True).start()
     server.serve_forever()
 
