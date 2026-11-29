@@ -10,6 +10,7 @@ The classes map onto the axes that have actually broken this tool:
   TestLegacyRecords       a meta.json older than the code reading it — the KeyError axis
   TestVersionSkew         a new CLI rendering what an older daemon served — the same axis, upstream
   TestInvocationContext   how a command is invoked, not what its argv says — the `ssh -n` axis
+  TestWatcher             the watcher's work follows the active jobs, not every record on disk
 
 Every subprocess runs against an isolated daemon: a fresh $JOBCTL_STATE_DIR *and* a free
 $JOBCTL_PORT. Both are required. The state dir alone gives the daemon its own files but not
@@ -194,6 +195,20 @@ def plant_fixture(state_dir, fixture_name):
         json.dump(meta, f, indent=2)
     open(os.path.join(d, "log"), "a").close()
     return meta["id"]
+
+
+def release_fifo(path):
+    """Unblock anything stuck opening the FIFO at `path` for reading, then remove it.
+
+    A non-blocking open for writing succeeds only while a reader waits on the other end, and
+    completing that rendezvous lets the reader's open() return; with no reader it fails, which
+    is the outcome the test wanted.
+    """
+    try:
+        os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+    except OSError:
+        pass
+    os.remove(path)
 
 
 def stop_isolated_daemon(env, state_dir):
@@ -934,6 +949,72 @@ class TestInvocationContext(unittest.TestCase):
             'echo MARKER-LOOP-DONE\n', env)
         self.assertIn("MARKER-LOOP-DONE", proc.stdout,
                       "the polling loop's trailing lines never ran")
+
+
+class TestWatcher(DaemonHarness, unittest.TestCase):
+    """The watcher reconciles the active jobs each tick, never every record on disk.
+
+    A state dir accumulates thousands of terminal records that will never change again, and a
+    watcher that read them all every two seconds spent CPU in proportion to every job ever
+    submitted. Nothing the CLI shows can tell a watcher that skips them from one that reads
+    them, so these tests watch the disk and the queue instead.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.start_daemon()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stop_daemon()
+
+    def meta_path(self, job_id):
+        return os.path.join(self.state_dir, "jobs", job_id, "meta.json")
+
+    def test_watcher_never_reads_a_terminal_record(self):
+        """A finished job's meta.json, swapped for a FIFO, would block any watcher that opened it.
+
+        Only the watcher starts a queued job, so the queued job starting is the proof that no
+        tick stalled on the finished one. An unreadable or deleted record could not show this:
+        the watcher swallows a read error and carries on, so it passes whether read or not.
+        """
+        finished = self.submit("--", "true", name="finished")
+        rc, out, err = run_cli(self.env, "wait", finished, "--timeout", "30", "--poll", "0.2")
+        self.assertEqual(rc, 0, f"the first job never finished: {out} {err}")
+        time.sleep(3)  # more than one watcher tick past the job going terminal
+        path = self.meta_path(finished)
+        os.remove(path)
+        os.mkfifo(path)
+        self.addCleanup(shutil.rmtree, os.path.dirname(path), ignore_errors=True)
+        self.addCleanup(release_fifo, path)
+
+        dependency = self.submit("--", "sleep", "3", name="fifodep")  # outlasts one tick
+        queued = self.submit("--after", dependency, "--", "true", name="fifoqueued")
+        rc, out, err = run_cli(self.env, "wait", queued, "--timeout", "15", "--poll", "0.2")
+        self.assertEqual(rc, 0, f"the watcher stalled reading a terminal record: {out} {err}")
+        self.assertEqual(json.loads(out)["exit_code"], 0)
+
+    def test_restarted_daemon_finalises_a_job_that_was_running(self):
+        """A fresh daemon must find, on disk, the jobs the one it replaced was watching."""
+        job_id = self.submit("--", "sleep", "5", name="restarted")
+        rc, out, err = run_cli(self.env, "daemon", "restart")
+        self.assertEqual(rc, 0, f"restart failed: {out} {err}")
+        with open(self.meta_path(job_id)) as f:
+            self.assertEqual(json.load(f)["status"], "running",
+                             "the job ended before the restart, so the old daemon finalised it")
+
+        # Read off disk, not through the daemon: every HTTP read reconciles the job itself, so
+        # only the file shows what the watcher did on its own.
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            with open(self.meta_path(job_id)) as f:
+                meta = json.load(f)
+            if meta["status"] == "exited":
+                break
+            time.sleep(0.2)
+        self.assertEqual(meta["status"], "exited",
+                         "the restarted daemon never finalised a job running across the restart")
+        self.assertEqual(meta["exit_code"], 0)
 
 
 if __name__ == "__main__":
