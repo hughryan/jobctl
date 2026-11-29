@@ -93,10 +93,10 @@ Report the returned job id back to the caller (typically the lead) and end the t
 If a subagent's job explicitly includes waiting for completion (e.g. "wait for training to finish, then evaluate"), do **not** poll with a tool call every ~30-60s - that burns a call per tick while wall time barely passes, and it does not out-wait the harness's own reaping of unmanaged background work. Instead use `jobctl wait`, which blocks inside a single foreground Bash call and returns cleanly on either outcome:
 
 ```bash
-jobctl wait "$JOB_ID" --timeout 540
+jobctl wait "$JOB_ID" --timeout 240
 ```
 
-One tool call is one wait. It blocks for up to `--timeout` seconds (default 540, 45 minutes at most) and returns exit 0 once the job reaches a terminal state, or exit 1 with `"timed_out": true` if not. On a timeout, check the log tail (*Detecting a stall* below) and make the same call again. The loop is yours - a tool call per iteration, with a turn between - and never a shell `while` around the wait:
+A subagent waits 240 seconds at most per call (see *Sizing `--timeout`* below: its cache lives five minutes). One tool call is one wait. It blocks for up to `--timeout` seconds (default 540, 45 minutes at most) and returns exit 0 once the job reaches a terminal state, or exit 1 with `"timed_out": true` if not. On a timeout, check the log tail (*Detecting a stall* below) and make the same call again. The loop is yours - a tool call per iteration, with a turn between - and never a shell `while` around the wait:
 
 - A shell loop inside one Bash call, or inside a Monitor, returns nothing to you until the job ends. No API request is made in the meantime, so the cache window described below is lost exactly as if the 45-minute bound were not there, and nobody looks at the log between waits.
 - Against `--host` it spins without a pause when `ssh` fails, since every failed wait exits non-zero at once.
@@ -105,13 +105,16 @@ Set the Bash call's own `timeout` a little above `--timeout`. A background watch
 
 ### Sizing `--timeout` - the cache window, not the harness ceiling
 
-The binding constraint on a single blocking call is not the harness's Bash timeout ceiling. It is your own prompt cache: the cached context has a 60-minute TTL that is refreshed on every API request the session makes, and while you sit blocked inside one foreground Bash call you make none. So what has to stay under 60 minutes is the *request-to-request* interval - block duration, plus the tool return, plus the model turn that follows. Exceed it and the session's whole context (often 250k+ tokens) is re-read cold, which costs far more than the extra call you were avoiding.
+The binding constraint on a single blocking call is not the harness's Bash timeout ceiling. It is your own prompt cache, which is refreshed on every API request you make, and while you sit blocked inside one foreground Bash call you make none. Its lifetime depends on who you are (measured 2026-11-28 from Claude Code transcripts' `usage.cache_creation`): a main session's cache lives **60 minutes** (`ephemeral_1h`), an Agent-tool **subagent's lives 5 minutes** (`ephemeral_5m`). What has to stay under that lifetime is the *start-to-start* interval between requests - block duration, plus the tool return, plus the model turn that follows. Exceed it and your whole context (often 250k+ tokens) is re-written cold at 1.25x input, against a warm read at 0.05x or less, which costs far more than the extra calls you were avoiding.
+
+- **Main session:** block up to the 45-minute bound below.
+- **Subagent:** keep every blocking call under four minutes - `jobctl wait <id> --timeout 240`, and `logs --follow` likewise - and wait longer through repeated calls of that size. Twenty-five warm wake-ups cost about what one cold one does.
 
 You cannot get this wrong by accident: `jobctl` enforces the bound rather than trusting advice. Any `--timeout` above `JOBCTL_MAX_WAIT` (default 2700s = 45 minutes, the remainder being margin for the turn) is clamped to it, with a note on stderr; `logs --follow` is bounded the same way. Exit codes are untouched, so a clamped wait that expires is an ordinary timeout: you wake, check the job, and wait again. Do not raise `JOBCTL_MAX_WAIT` to get a longer block - it is the user's setting, sized against the user's cache.
 
-Waking is therefore the intended shape, not a workaround: returning to the model at least every 45 minutes is what keeps the cache warm through a long run, and each wake-up is a free checkpoint (see below). Within that bound, still size `--timeout` from evidence rather than guessing:
+Waking is therefore the intended shape, not a workaround: returning to the model at least every 45 minutes (every four, as a subagent) is what keeps the cache warm through a long run, and each wake-up is a free checkpoint (see below). Within that bound, still size `--timeout` from evidence rather than guessing:
 
-- With no duration estimate yet, start with the 540s default (or shorter) and use what you observe - log growth rate, epoch/step timestamps, a stated ETA in the tool's own output - to size the next call's `--timeout`, rather than jumping straight to the bound.
+- With no duration estimate yet, start with the 540s default (or shorter; a subagent never above 240) and use what you observe - log growth rate, epoch/step timestamps, a stated ETA in the tool's own output - to size the next call's `--timeout`, rather than jumping straight to the bound.
 - Once a job has an evidenced steady rate (e.g. "3 epochs in 6 minutes, 47 to go"), it's reasonable to size `--timeout` to most of the remaining estimate in fewer, larger calls.
 - Never pass a multi-thousand-second `--timeout` as a first guess for a job with no prior evidence of how long it runs.
 

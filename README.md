@@ -282,10 +282,13 @@ as `--since`, so `JOBCTL_MAX_WAIT=45m` and `JOBCTL_MAX_WAIT=2700` are the same t
 value warns on stderr and falls back to the default rather than failing the command.
 
 That number is not about anything inside `jobctl`. It is sized against the *caller's* prompt cache:
-an AI coding agent's cached context has a 60-minute TTL that is refreshed on each API request the
-session makes, and it makes none while blocked inside a single tool call. Block for longer than the
-TTL and the session's entire context — often hundreds of thousands of tokens — is re-read cold. 45
-minutes leaves margin for the tool return and the model turn that follow the block.
+an AI coding agent's cached context has a TTL that is refreshed on each API request the session
+makes, and it makes none while blocked inside a single tool call. Block for longer than the TTL and
+the session's entire context — often hundreds of thousands of tokens — is re-written cold. In Claude
+Code a main session's cache lives 60 minutes, and 45 minutes leaves margin for the tool return and
+the model turn that follow the block. An Agent-tool subagent's lives only 5 minutes (both measured
+2026-11-28 from transcripts' `usage.cache_creation`), so a subagent passes `--timeout 240` and waits
+longer through repeated calls; the cap cannot tell the two callers apart.
 
 A `--timeout` larger than the cap is clamped, with a note on stderr so the JSON on stdout stays
 parseable. Exit codes are unaffected: a clamped wait that expires is an ordinary timeout, so a
